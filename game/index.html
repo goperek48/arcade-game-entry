@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VOID SALVAGE — Arcade</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; background: #04050d; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Segoe UI", Verdana, sans-serif; }
+  #wrap { position: relative; width: 960px; height: 600px; box-shadow: 0 0 60px rgba(53, 240, 255, .18), 0 0 120px rgba(255, 61, 240, .10); }
+  canvas { display: block; width: 960px; height: 600px; background: #04050d; cursor: crosshair; }
+  #hint { position: absolute; left: 0; right: 0; bottom: 6px; text-align: center; color: rgba(180, 220, 255, .45); font-size: 11px; letter-spacing: 2px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="hint">ARROWS / WASD MOVE &nbsp;·&nbsp; SPACE / CLICK FIRE &nbsp;·&nbsp; P PAUSE &nbsp;·&nbsp; M SOUND</div>
+</div>
+<script>
+"use strict";
+/* VOID SALVAGE — an original arcade game.
+   Pilot the salvage skiff "Kestrel" through a collapsing asteroid belt:
+   blast rocks, scoop the glowing cores they drop, chain pickups into a
+   combo, and survive the escalating waves. No network, no libraries. */
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 960, H = 600;
+const TAU = Math.PI * 2;
+
+/* ---------- deterministic RNG (seeded for screenshots) ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+let rng = mulberry32((Math.random() * 1e9) | 0);
+const rand = (a, b) => a + rng() * (b - a);
+const randi = (a, b) => Math.floor(rand(a, b + 1));
+const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const dist2 = (ax, ay, bx, by) => { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; };
+
+/* ---------- screenshot modes: ?shot=start|play|end&seed=N ---------- */
+const qs = new URLSearchParams(location.search);
+const SHOT = qs.get("shot") || "";
+const SEED = parseInt(qs.get("seed") || "7", 10) || 7;
+if (SHOT) rng = mulberry32(SEED);
+
+/* ---------- audio: tiny WebAudio synth, no files ---------- */
+const AudioSys = {
+  ctx: null, muted: false, enabled: false,
+  ensure() {
+    if (this.enabled) return;
+    try {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      this.enabled = true;
+    } catch (e) { this.enabled = false; }
+  },
+  tone(freq, dur, type, vol, slideTo) {
+    if (!this.enabled || this.muted || !this.ctx) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || "square";
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+    g.gain.setValueAtTime(vol || 0.12, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  },
+  shoot() { this.tone(720, 0.09, "square", 0.05, 240); },
+  boom() { this.tone(160, 0.35, "sawtooth", 0.16, 40); this.tone(90, 0.3, "triangle", 0.14, 30); },
+  pickup(combo) { const f = 520 + Math.min(combo, 8) * 70; this.tone(f, 0.12, "sine", 0.12, f * 1.6); },
+  hurt() { this.tone(220, 0.4, "sawtooth", 0.18, 55); },
+  wave() { this.tone(392, 0.16, "triangle", 0.12); setTimeout(() => this.tone(523, 0.22, "triangle", 0.12), 140); },
+  over() { [330, 262, 196, 131].forEach((f, i) => setTimeout(() => this.tone(f, 0.3, "triangle", 0.13), i * 170)); }
+};
+
+/* ---------- game state ---------- */
+const STATE = { TITLE: 0, PLAYING: 1, PAUSED: 2, OVER: 3 };
+const game = {
+  state: STATE.TITLE,
+  score: 0, best: 0, lives: 3, wave: 1,
+  combo: 0, comboTimer: 0, comboMax: 5,
+  shake: 0, time: 0, waveBanner: 0, waveBonus: 0,
+  fireCd: 0, invuln: 0, flash: 0,
+  asteroids: [], bolts: [], cores: [], parts: [], stars: [], floaters: [],
+  ship: { x: W / 2, y: H - 110, vx: 0, vy: 0, angle: -Math.PI / 2, r: 16, thrust: 0 },
+};
+try { game.best = parseInt(localStorage.getItem("voidsalvage_best") || "0", 10) || 0; } catch (e) { game.best = 0; }
+
+/* nebula backdrop, pre-rendered once */
+const nebula = document.createElement("canvas");
+nebula.width = W; nebula.height = H;
+(function paintNebula() {
+  const n = nebula.getContext("2d");
+  const g = n.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#070818"); g.addColorStop(0.55, "#0a0624"); g.addColorStop(1, "#04050d");
+  n.fillStyle = g; n.fillRect(0, 0, W, H);
+  const blobs = [
+    [180, 130, 260, "rgba(64, 40, 160, 0.20)"], [780, 110, 220, "rgba(16, 120, 150, 0.16)"],
+    [480, 480, 300, "rgba(150, 30, 120, 0.13)"], [860, 470, 200, "rgba(30, 90, 160, 0.15)"],
+    [90, 480, 180, "rgba(20, 140, 120, 0.12)"],
+  ];
+  for (const [x, y, r, c] of blobs) {
+    const rg = n.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, c); rg.addColorStop(1, "rgba(0,0,0,0)");
+    n.fillStyle = rg; n.beginPath(); n.arc(x, y, r, 0, TAU); n.fill();
+  }
+})();
+function makeStars() {
+  game.stars = [];
+  for (let i = 0; i < 130; i++) {
+    game.stars.push({ x: rand(0, W), y: rand(0, H), z: rand(0.25, 1), s: rand(0.6, 2.1), tw: rand(0, TAU) });
+  }
+}
+makeStars();
+
+/* ---------- input ---------- */
+const keys = {};
+const mouse = { x: W / 2, y: H - 200, down: false, active: false };
+addEventListener("keydown", (e) => {
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  AudioSys.ensure();
+  if (e.key === "m" || e.key === "M") AudioSys.muted = !AudioSys.muted;
+  if (e.key === "p" || e.key === "P") {
+    if (game.state === STATE.PLAYING) game.state = STATE.PAUSED;
+    else if (game.state === STATE.PAUSED) game.state = STATE.PLAYING;
+  }
+  if ((e.key === "Enter" || e.key === " ") && game.state === STATE.TITLE) startGame();
+  if ((e.key === "r" || e.key === "R") && game.state === STATE.OVER) startGame();
+  if (e.key === "Enter" && game.state === STATE.OVER) startGame();
+});
+addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener("mousemove", (e) => {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+  mouse.active = true;
+});
+cv.addEventListener("mousedown", (e) => {
+  AudioSys.ensure();
+  mouse.down = true;
+  if (game.state === STATE.TITLE) startGame();
+  else if (game.state === STATE.OVER) startGame();
+});
+addEventListener("mouseup", () => { mouse.down = false; });
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+
+/* ---------- entities ---------- */
+function spawnAsteroid(size, x, y, vx, vy) {
+  const conf = {
+    large: { r: rand(34, 46), hp: 3, score: 150 },
+    medium: { r: rand(20, 28), hp: 2, score: 100 },
+    small: { r: rand(10, 14), hp: 1, score: 50 },
+  }[size];
+  const verts = [];
+  const n = randi(9, 12);
+  for (let i = 0; i < n; i++) verts.push(rand(0.72, 1.18));
+  game.asteroids.push({
+    size, x: x ?? rand(40, W - 40), y: y ?? -50,
+    vx: vx ?? rand(-40, 40), vy: vy ?? rand(45 + game.wave * 7, 95 + game.wave * 9),
+    r: conf.r, hp: conf.hp, maxHp: conf.hp, score: conf.score,
+    rot: rand(0, TAU), vr: rand(-1.4, 1.4), verts, tint: pick(["#8a7f9e", "#9e8a7f", "#7f9e9a", "#a08a9e"]),
+  });
+}
+function spawnWave(n) {
+  game.wave = n;
+  game.waveBanner = 2.4;
+  const count = Math.min(4 + n * 2, 22);
+  for (let i = 0; i < count; i++) {
+    const size = rng() < 0.55 ? "large" : (rng() < 0.6 ? "medium" : "small");
+    spawnAsteroid(size, rand(40, W - 40), rand(-260, -40));
+  }
+  AudioSys.wave();
+}
+function spawnCore(x, y) {
+  game.cores.push({ x, y, vx: rand(-25, 25), vy: rand(20, 55), r: 9, t: 0, life: 9, hue: pick(["#52ff9e", "#35f0ff", "#ffc233"]) });
+}
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), s = rand(speed * 0.25, speed);
+    game.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.35, 0.9), max: 0.9, color, s: rand(1.5, 4) });
+  }
+}
+function floater(x, y, text, color) {
+  game.floaters.push({ x, y, text, color: color || "#fff", life: 1.1 });
+}
+function fireBolt() {
+  const s = game.ship;
+  const doubleShot = game.combo >= 3;
+  const shots = doubleShot ? [-7, 7] : [0];
+  for (const off of shots) {
+    game.bolts.push({ x: s.x + Math.cos(s.angle) * 20 + Math.cos(s.angle + Math.PI / 2) * off, y: s.y + Math.sin(s.angle) * 20 + Math.sin(s.angle + Math.PI / 2) * off, vx: Math.cos(s.angle) * 560, vy: Math.sin(s.angle) * 560, r: 4, life: 1.1 });
+  }
+  AudioSys.shoot();
+}
+function startGame() {
+  game.state = STATE.PLAYING;
+  game.score = 0; game.lives = 3; game.wave = 0;
+  game.combo = 0; game.comboTimer = 0; game.invuln = 0; game.flash = 0;
+  game.asteroids = []; game.bolts = []; game.cores = []; game.parts = []; game.floaters = [];
+  game.ship.x = W / 2; game.ship.y = H - 110; game.ship.vx = 0; game.ship.vy = 0; game.ship.angle = -Math.PI / 2;
+  spawnWave(1);
+}
+function gameOver() {
+  game.state = STATE.OVER;
+  if (game.score > game.best) {
+    game.best = game.score;
+    try { localStorage.setItem("voidsalvage_best", String(game.best)); } catch (e) {}
+  }
+  burst(game.ship.x, game.ship.y, "#ff5a3c", 60, 320);
+  burst(game.ship.x, game.ship.y, "#ffc233", 40, 220);
+  AudioSys.over();
+  game.shake = 14;
+}
+function loseLife() {
+  game.lives--;
+  game.combo = 0; game.comboTimer = 0;
+  game.invuln = 2.2; game.flash = 0.35; game.shake = 12;
+  burst(game.ship.x, game.ship.y, "#ff5a3c", 45, 300);
+  AudioSys.hurt();
+  if (game.lives <= 0) gameOver();
+}/* ---------- update ---------- */
+function update(dt) {
+  game.time += dt;
+  if (game.shake > 0) game.shake = Math.max(0, game.shake - dt * 26);
+  if (game.flash > 0) game.flash -= dt;
+  if (game.waveBanner > 0) game.waveBanner -= dt;
+  for (const st of game.stars) { st.y += dt * 14 * st.z; st.tw += dt * 2; if (st.y > H + 2) { st.y = -2; st.x = rand(0, W); } }
+  for (let i = game.parts.length - 1; i >= 0; i--) {
+    const p = game.parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98; p.life -= dt;
+    if (p.life <= 0) game.parts.splice(i, 1);
+  }
+  for (let i = game.floaters.length - 1; i >= 0; i--) {
+    const f = game.floaters[i];
+    f.y -= dt * 34; f.life -= dt;
+    if (f.life <= 0) game.floaters.splice(i, 1);
+  }
+  if (game.state !== STATE.PLAYING) return;
+
+  const s = game.ship;
+  if (game.invuln > 0) game.invuln -= dt;
+  if (game.comboTimer > 0) { game.comboTimer -= dt; if (game.comboTimer <= 0) game.combo = 0; }
+
+  /* movement: keyboard thrust + mouse steer */
+  const ACC = 900, MAXV = 340;
+  let ax = 0, ay = 0;
+  if (keys["arrowleft"] || keys["a"]) ax -= 1;
+  if (keys["arrowright"] || keys["d"]) ax += 1;
+  if (keys["arrowup"] || keys["w"]) ay -= 1;
+  if (keys["arrowdown"] || keys["s"]) ay += 1;
+  if (ax || ay) {
+    const m = Math.hypot(ax, ay);
+    s.vx += (ax / m) * ACC * dt; s.vy += (ay / m) * ACC * dt;
+    s.angle = Math.atan2(s.vy, s.vx);
+    s.thrust = 1;
+  } else if (mouse.active) {
+    const dx = mouse.x - s.x, dy = mouse.y - s.y, d = Math.hypot(dx, dy);
+    if (d > 8) {
+      s.vx += (dx / d) * ACC * 0.85 * dt; s.vy += (dy / d) * ACC * 0.85 * dt;
+      s.angle = Math.atan2(dy, dx);
+      s.thrust = 0.7;
+    } else s.thrust = 0;
+  } else s.thrust = 0;
+  const sp = Math.hypot(s.vx, s.vy);
+  if (sp > MAXV) { s.vx = (s.vx / sp) * MAXV; s.vy = (s.vy / sp) * MAXV; }
+  s.vx *= Math.pow(0.12, dt); s.vy *= Math.pow(0.12, dt);
+  s.x = clamp(s.x + s.vx * dt, 20, W - 20);
+  s.y = clamp(s.y + s.vy * dt, 70, H - 20);
+  if (s.thrust > 0 && rng() < 0.6) {
+    game.parts.push({ x: s.x - Math.cos(s.angle) * 18, y: s.y - Math.sin(s.angle) * 18, vx: -Math.cos(s.angle) * 90 + rand(-20, 20), vy: -Math.sin(s.angle) * 90 + rand(-20, 20), life: rand(0.2, 0.45), max: 0.45, color: pick(["#35f0ff", "#ffc233", "#ff8a3c"]), s: rand(1.5, 3) });
+  }
+
+  /* firing */
+  game.fireCd -= dt;
+  if ((keys[" "] || mouse.down) && game.fireCd <= 0) { fireBolt(); game.fireCd = 0.14; }
+
+  /* bolts */
+  for (let i = game.bolts.length - 1; i >= 0; i--) {
+    const b = game.bolts[i];
+    b.x += b.vx * dt; b.y += b.vy * dt; b.life -= dt;
+    if (b.life <= 0 || b.x < -20 || b.x > W + 20 || b.y < -20 || b.y > H + 20) game.bolts.splice(i, 1);
+  }
+  /* asteroids */
+  for (let i = game.asteroids.length - 1; i >= 0; i--) {
+    const a = game.asteroids[i];
+    a.x += a.vx * dt; a.y += a.vy * dt; a.rot += a.vr * dt;
+    if (a.x < -a.r - 20) a.x = W + a.r + 10;
+    if (a.x > W + a.r + 20) a.x = -a.r - 10;
+    if (a.y > H + a.r + 30) { game.asteroids.splice(i, 1); continue; }
+    /* bolt hits */
+    let dead = false;
+    for (let j = game.bolts.length - 1; j >= 0; j--) {
+      const b = game.bolts[j];
+      if (dist2(a.x, a.y, b.x, b.y) < (a.r + b.r) * (a.r + b.r)) {
+        game.bolts.splice(j, 1);
+        a.hp--;
+        burst(b.x, b.y, "#bfefff", 6, 160);
+        if (a.hp <= 0) { destroyAsteroid(i); dead = true; }
+        break;
+      }
+    }
+    if (dead) continue;
+    /* ship collision */
+    if (game.invuln <= 0 && dist2(a.x, a.y, s.x, s.y) < (a.r * 0.85 + s.r * 0.8) * (a.r * 0.85 + s.r * 0.8)) {
+      destroyAsteroid(i, true);
+      loseLife();
+    }
+  }
+  /* cores: drift, magnet, collect */
+  for (let i = game.cores.length - 1; i >= 0; i--) {
+    const c = game.cores[i];
+    c.t += dt; c.life -= dt;
+    const d = Math.hypot(s.x - c.x, s.y - c.y);
+    if (d < 130) { c.vx += ((s.x - c.x) / d) * 320 * dt; c.vy += ((s.y - c.y) / d) * 320 * dt; }
+    c.x += c.vx * dt; c.y += c.vy * dt;
+    if (c.life <= 0 || c.y > H + 20) { game.cores.splice(i, 1); continue; }
+    if (d < s.r + c.r + 6) {
+      game.cores.splice(i, 1);
+      game.combo = Math.min(game.combo + 1, 99);
+      game.comboTimer = 3;
+      const mult = 1 + Math.floor(game.combo / 4);
+      const gain = 25 * mult;
+      game.score += gain;
+      floater(c.x, c.y - 12, "+" + gain + (mult > 1 ? "  x" + mult : ""), c.hue);
+      burst(c.x, c.y, c.hue, 12, 180);
+      AudioSys.pickup(game.combo);
+    }
+  }
+  /* wave clear -> next wave */
+  if (game.asteroids.length === 0 && game.state === STATE.PLAYING) {
+    game.waveBonus = 100 * game.wave;
+    game.score += game.waveBonus;
+    floater(W / 2, H / 2 - 40, "WAVE BONUS +" + game.waveBonus, "#ffc233");
+    spawnWave(game.wave + 1);
+  }
+}
+function destroyAsteroid(idx, byCrash) {
+  const a = game.asteroids[idx];
+  game.asteroids.splice(idx, 1);
+  burst(a.x, a.y, a.tint, a.size === "large" ? 26 : a.size === "medium" ? 18 : 12, a.size === "large" ? 260 : 200);
+  burst(a.x, a.y, "#ff8a3c", 10, 180);
+  if (!byCrash) {
+    game.score += a.score;
+    floater(a.x, a.y, "+" + a.score, "#bfefff");
+    if (rng() < 0.7) spawnCore(a.x, a.y);
+  }
+  AudioSys.boom();
+  game.shake = Math.max(game.shake, a.size === "large" ? 7 : 4);
+  const kids = { large: "medium", medium: "small", small: null }[a.size];
+  if (kids) {
+    for (let k = 0; k < 2; k++) {
+      const ang = rand(0, TAU);
+      spawnAsteroid(kids, a.x + Math.cos(ang) * 10, a.y + Math.sin(ang) * 10, Math.cos(ang) * rand(60, 140), Math.sin(ang) * rand(40, 110) + 30);
+    }
+  }
+}
+
+/* ---------- render ---------- */
+function drawShip(x, y, angle, scale, color) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(angle); ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.moveTo(20, 0); ctx.lineTo(-14, -12); ctx.lineTo(-8, 0); ctx.lineTo(-14, 12); ctx.closePath();
+  ctx.fillStyle = color || "#35f0ff";
+  ctx.shadowColor = "#35f0ff"; ctx.shadowBlur = 14;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#04050d";
+  ctx.beginPath(); ctx.arc(5, 0, 4.5, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#ffc233";
+  ctx.beginPath(); ctx.arc(5, 0, 2.2, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+function drawAsteroid(a) {
+  ctx.save();
+  ctx.translate(a.x, a.y); ctx.rotate(a.rot);
+  ctx.beginPath();
+  for (let i = 0; i < a.verts.length; i++) {
+    const ang = (i / a.verts.length) * TAU;
+    const r = a.r * a.verts[i];
+    if (i === 0) ctx.moveTo(Math.cos(ang) * r, Math.sin(ang) * r);
+    else ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "#1a1426";
+  ctx.fill();
+  ctx.strokeStyle = a.tint; ctx.lineWidth = 2;
+  ctx.shadowColor = a.tint; ctx.shadowBlur = 8;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "rgba(255,255,255,0.10)";
+  ctx.beginPath(); ctx.arc(-a.r * 0.3, -a.r * 0.25, a.r * 0.22, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(a.r * 0.35, a.r * 0.3, a.r * 0.14, 0, TAU); ctx.fill();
+  if (a.hp < a.maxHp) {
+    ctx.fillStyle = "rgba(255,90,60,0.85)";
+    ctx.fillRect(-a.r, -a.r - 10, a.r * 2 * (a.hp / a.maxHp), 3);
+  }
+  ctx.restore();
+}
+function render() {
+  ctx.save();
+  if (game.shake > 0) ctx.translate(rand(-game.shake, game.shake) * 0.5, rand(-game.shake, game.shake) * 0.5);
+  ctx.drawImage(nebula, 0, 0);
+  for (const st of game.stars) {
+    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(st.tw));
+    ctx.fillStyle = "#cfe8ff";
+    ctx.fillRect(st.x, st.y, st.s, st.s);
+  }
+  ctx.globalAlpha = 1;
+  for (const c of game.cores) {
+    const pulse = 1 + Math.sin(c.t * 6) * 0.15;
+    const alpha = c.life < 2 ? (Math.sin(c.t * 14) > 0 ? 1 : 0.25) : 1;
+    ctx.globalAlpha = alpha;
+    ctx.save();
+    ctx.translate(c.x, c.y); ctx.scale(pulse, pulse);
+    ctx.shadowColor = c.hue; ctx.shadowBlur = 16;
+    ctx.fillStyle = c.hue;
+    ctx.beginPath();
+    ctx.moveTo(0, -9); ctx.lineTo(6, -6); ctx.lineTo(9, 0); ctx.lineTo(6, 6); ctx.lineTo(0, 9); ctx.lineTo(-6, 6); ctx.lineTo(-9, 0); ctx.lineTo(-6, -6);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+  for (const a of game.asteroids) drawAsteroid(a);
+  for (const b of game.bolts) {
+    ctx.save();
+    ctx.shadowColor = "#7df9ff"; ctx.shadowBlur = 12;
+    ctx.strokeStyle = "#aef4ff"; ctx.lineWidth = 3; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(b.x - b.vx * 0.02, b.y - b.vy * 0.02); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.restore();
+  }
+  for (const p of game.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.s / 2, p.y - p.s / 2, p.s, p.s);
+  }
+  ctx.globalAlpha = 1;
+  if (game.state !== STATE.OVER) {
+    const s = game.ship;
+    const blink = game.invuln > 0 && Math.floor(game.time * 12) % 2 === 0;
+    if (!blink) {
+      if (s.thrust > 0) {
+        ctx.save();
+        ctx.translate(s.x, s.y); ctx.rotate(s.angle);
+        ctx.fillStyle = "#ff8a3c"; ctx.shadowColor = "#ff8a3c"; ctx.shadowBlur = 14;
+        ctx.beginPath(); ctx.moveTo(-14, -5); ctx.lineTo(-14 - rand(8, 18), 0); ctx.lineTo(-14, 5); ctx.closePath(); ctx.fill();
+        ctx.restore();
+      }
+      drawShip(s.x, s.y, s.angle, 1, "#35f0ff");
+    }
+  }
+  for (const f of game.floaters) {
+    ctx.globalAlpha = Math.max(0, f.life);
+    ctx.font = "bold 15px 'Segoe UI', Verdana, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  drawHUD();
+  if (game.state === STATE.TITLE) drawTitle();
+  else if (game.state === STATE.PAUSED) drawPaused();
+  else if (game.state === STATE.OVER) drawGameOver();
+  if (game.waveBanner > 0 && game.state === STATE.PLAYING) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, game.waveBanner);
+    ctx.font = "bold 44px 'Segoe UI', Verdana, sans-serif";
+    ctx.textAlign = "center";
+    ctx.shadowColor = "#35f0ff"; ctx.shadowBlur = 24;
+    ctx.fillStyle = "#eafcff";
+    ctx.fillText("WAVE " + game.wave, W / 2, H / 2 - 30);
+    ctx.font = "16px 'Segoe UI', Verdana, sans-serif";
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = "#9fe8ff";
+    ctx.fillText("the belt gets thicker — good luck, salvage", W / 2, H / 2 + 2);
+    ctx.restore();
+  }
+  if (game.flash > 0) {
+    ctx.fillStyle = "rgba(255,60,40," + (game.flash * 0.55).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+function drawHUD() {
+  ctx.save();
+  ctx.textBaseline = "alphabetic";
+  /* score, top centre */
+  ctx.textAlign = "center";
+  ctx.font = "bold 13px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "rgba(159,232,255,0.75)";
+  ctx.fillText("S C O R E", W / 2, 24);
+  ctx.font = "bold 30px 'Segoe UI', Verdana, sans-serif";
+  ctx.shadowColor = "#35f0ff"; ctx.shadowBlur = 12;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(String(game.score).padStart(6, "0"), W / 2, 56);
+  ctx.shadowBlur = 0;
+  /* combo meter under score */
+  if (game.combo > 1 && game.state === STATE.PLAYING) {
+    const mult = 1 + Math.floor(game.combo / 4);
+    const w = 120 * (game.comboTimer / 3);
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.fillRect(W / 2 - 60, 64, 120, 5);
+    ctx.fillStyle = "#52ff9e";
+    ctx.fillRect(W / 2 - 60, 64, Math.max(0, w), 5);
+    ctx.font = "bold 12px 'Segoe UI', Verdana, sans-serif";
+    ctx.fillStyle = "#52ff9e";
+    ctx.fillText("COMBO x" + mult + "  ·  " + game.combo + " CORES", W / 2, 84);
+  }
+  /* lives, top left */
+  ctx.textAlign = "left";
+  ctx.font = "bold 13px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "rgba(159,232,255,0.75)";
+  ctx.fillText("L I V E S", 18, 24);
+  for (let i = 0; i < 3; i++) {
+    if (i < game.lives) drawShip(34 + i * 30, 46, -Math.PI / 2, 0.62, "#35f0ff");
+    else {
+      ctx.save();
+      ctx.globalAlpha = 0.22;
+      drawShip(34 + i * 30, 46, -Math.PI / 2, 0.62, "#8a93b8");
+      ctx.restore();
+    }
+  }
+  /* wave, top right */
+  ctx.textAlign = "right";
+  ctx.font = "bold 13px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "rgba(159,232,255,0.75)";
+  ctx.fillText("W A V E", W - 18, 24);
+  ctx.font = "bold 30px 'Segoe UI', Verdana, sans-serif";
+  ctx.shadowColor = "#ff3df0"; ctx.shadowBlur = 12;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(String(game.wave).padStart(2, "0"), W - 18, 56);
+  ctx.shadowBlur = 0;
+  ctx.font = "12px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "rgba(159,232,255,0.75)";
+  ctx.fillText("BEST " + String(Math.max(game.best, game.score)).padStart(6, "0"), W - 18, 76);
+  ctx.restore();
+}
+function overlayPanel() {
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 6, 18, 0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "rgba(53,240,255,0.35)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(180, 90, W - 360, H - 180);
+  ctx.restore();
+}
+function drawTitle() {
+  overlayPanel();
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.font = "bold 64px 'Segoe UI', Verdana, sans-serif";
+  ctx.shadowColor = "#35f0ff"; ctx.shadowBlur = 30;
+  ctx.fillStyle = "#eafcff";
+  ctx.fillText("VOID SALVAGE", W / 2, 210);
+  ctx.shadowColor = "#ff3df0"; ctx.shadowBlur = 18;
+  ctx.font = "bold 20px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#ffb3f8";
+  ctx.fillText("— blast the belt · scoop the cores · chain the combo —", W / 2, 248);
+  ctx.shadowBlur = 0;
+  ctx.font = "15px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#bfe6ff";
+  ctx.fillText("ARROWS / WASD or MOUSE to fly      SPACE / CLICK to fire", W / 2, 300);
+  ctx.fillText("Cores are worth 25 × your combo multiplier. 3 lives. Waves never stop.", W / 2, 326);
+  ctx.fillText("Asteroids split when blasted — small ones are worth the risk.", W / 2, 352);
+  ctx.font = "bold 18px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#ffc233";
+  ctx.fillText("CLICK OR PRESS ENTER TO LAUNCH", W / 2, 408);
+  if (game.best > 0) {
+    ctx.font = "14px 'Segoe UI', Verdana, sans-serif";
+    ctx.fillStyle = "rgba(159,232,255,0.8)";
+    ctx.fillText("BEST RUN: " + game.best.toLocaleString("en-US"), W / 2, 440);
+  }
+  ctx.restore();
+}
+function drawPaused() {
+  overlayPanel();
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.font = "bold 44px 'Segoe UI', Verdana, sans-serif";
+  ctx.shadowColor = "#35f0ff"; ctx.shadowBlur = 20;
+  ctx.fillStyle = "#eafcff";
+  ctx.fillText("PAUSED", W / 2, 280);
+  ctx.shadowBlur = 0;
+  ctx.font = "15px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#bfe6ff";
+  ctx.fillText("Press P to keep flying", W / 2, 318);
+  ctx.restore();
+}
+function drawGameOver() {
+  overlayPanel();
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.font = "bold 52px 'Segoe UI', Verdana, sans-serif";
+  ctx.shadowColor = "#ff3d5a"; ctx.shadowBlur = 26;
+  ctx.fillStyle = "#ffe9ec";
+  ctx.fillText("KESTREL DOWN", W / 2, 200);
+  ctx.shadowBlur = 0;
+  ctx.font = "15px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#bfe6ff";
+  ctx.fillText("the belt claims another salvage skiff", W / 2, 232);
+  ctx.font = "bold 13px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "rgba(159,232,255,0.75)";
+  ctx.fillText("F I N A L   S C O R E", W / 2, 292);
+  ctx.font = "bold 46px 'Segoe UI', Verdana, sans-serif";
+  ctx.shadowColor = "#ffc233"; ctx.shadowBlur = 18;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(game.score.toLocaleString("en-US"), W / 2, 344);
+  ctx.shadowBlur = 0;
+  ctx.font = "15px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#bfe6ff";
+  ctx.fillText("WAVE " + game.wave + "  ·  BEST " + Math.max(game.best, game.score).toLocaleString("en-US"), W / 2, 378);
+  ctx.font = "bold 18px 'Segoe UI', Verdana, sans-serif";
+  ctx.fillStyle = "#ffc233";
+  ctx.fillText("PRESS R OR CLICK TO FLY AGAIN", W / 2, 428);
+  ctx.restore();
+}
+
+/* ---------- screenshot staging: fixed, seeded scenes ---------- */
+function stageShot(kind) {
+  if (kind === "start") {
+    game.state = STATE.TITLE;
+    game.score = 1240; game.lives = 3; game.wave = 1;
+    for (let i = 0; i < 5; i++) spawnAsteroid(pick(["large", "medium", "small"]), rand(80, W - 80), rand(120, 420));
+    for (let i = 0; i < 4; i++) spawnCore(rand(150, W - 150), rand(150, 380));
+    game.ship.x = W / 2; game.ship.y = H - 130; game.ship.angle = -Math.PI / 2;
+  } else if (kind === "play") {
+    startGame();
+    game.score = 2860; game.lives = 2; game.combo = 6; game.comboTimer = 2.4;
+    game.asteroids = [];
+    spawnAsteroid("large", 300, 150, 20, 60);
+    spawnAsteroid("medium", 620, 120, -30, 80);
+    spawnAsteroid("small", 700, 260, -50, 110);
+    spawnAsteroid("medium", 180, 300, 40, 70);
+    spawnAsteroid("large", 480, 90, 10, 55);
+    spawnCore(430, 300); spawnCore(560, 350); spawnCore(250, 200);
+    game.ship.x = 470; game.ship.y = 440; game.ship.angle = -Math.PI / 2;
+    game.bolts.push({ x: 470, y: 400, vx: 0, vy: -560, r: 4, life: 1 });
+    game.bolts.push({ x: 462, y: 415, vx: -40, vy: -560, r: 4, life: 1 });
+    burst(300, 150, "#ff8a3c", 14, 200);
+    burst(620, 120, "#bfefff", 10, 160);
+    game.waveBanner = 0;
+    for (let i = 0; i < 40; i++) update(1 / 60);
+    game.state = STATE.PLAYING;
+  } else if (kind === "end") {
+    game.state = STATE.OVER;
+    game.score = 7420; game.best = 7420; game.lives = 0; game.wave = 6;
+    for (let i = 0; i < 4; i++) spawnAsteroid(pick(["medium", "small"]), rand(80, W - 80), rand(120, 400));
+    burst(W / 2, H - 130, "#ff5a3c", 30, 260);
+  }
+  render();
+}
+
+/* ---------- main loop ---------- */
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+if (SHOT) {
+  stageShot(SHOT);
+} else {
+  requestAnimationFrame(loop);
+}
+
+</script>
+</body>
+</html>
